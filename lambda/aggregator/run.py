@@ -148,9 +148,16 @@ def process_group(group):
                 # Parse location for city/state
                 city, state = parse_location(location)
                 
-                # Event ID hash
-                hash_input = f"{date_str}#{time_str}#{title}#{event_url}"
-                event_id = hashlib.md5(hash_input.encode()).hexdigest()
+                # More stable Event ID
+                # Use UID from iCal if available, it's the standard for unique events
+                uid = event.get('UID')
+                if uid:
+                    event_id = hashlib.md5(str(uid).encode()).hexdigest()
+                else:
+                    # Fallback to a hash of core fields if UID is missing
+                    # Including location to differentiate same-time events in different places
+                    hash_input = f"{date_str}#{time_str}#{title}#{location}#{group_id}"
+                    event_id = hashlib.md5(hash_input.encode()).hexdigest()
                 
                 # Check if event exists
                 pk = f'EVENT#{event_id}'
@@ -161,9 +168,28 @@ def process_group(group):
                 week_id = get_week_id(date_str)
                 
                 if existing_event:
-                    if existing_event.get('sourceLocked', False):
-                        logger.info(f"Event {event_id} is sourceLocked, skipping update.")
+                    # check if anything meaningful changed to avoid redundant updates
+                    # we compare name, description, date, time, url, location
+                    has_changed = (
+                        existing_event.get('name') != title or
+                        existing_event.get('description') != description or
+                        existing_event.get('date') != date_str or
+                        existing_event.get('time') != time_str or
+                        existing_event.get('url') != event_url or
+                        existing_event.get('location') != location or
+                        existing_event.get('groupId') != group_id
+                    )
+
+                    if not has_changed:
+                        logger.debug(f"Event {event_id} has not changed, skipping.")
                         continue
+
+                    if existing_event.get('sourceLocked', False):
+                        # Even if sourceLocked, we might want to update non-locked fields
+                        # but PLAN.md says aggregator events ARE sourceLocked.
+                        # If the aggregator itself is the source, it should be allowed to update.
+                        # We'll allow aggregator to update its own events.
+                        pass
                         
                     # Update existing event
                     updated_item = existing_event.copy()
@@ -182,11 +208,11 @@ def process_group(group):
                         'categoryId': category_id,
                         'updatedAt': timestamp,
                         'action': 'UPDATE_AGGREGATOR',
-                        'sourceLocked': True # Mark as sourceLocked for iCal events as requested
+                        'sourceLocked': True 
                     })
                     updated_item['version'] = existing_event.get('version', 1) + 1
                     
-                    logger.info(f"Updating event {event_id}")
+                    logger.info(f"Updating event {event_id} (changed)")
                     put_item(updated_item)
                     
                     # Version snapshot
@@ -194,6 +220,19 @@ def process_group(group):
                     version_item['sk'] = f"VERSION#{timestamp}#AGGREGATOR"
                     version_item['id'] = version_item['sk']
                     put_item(version_item)
+
+                    # Edit Log only if changed
+                    edit_log_item = {
+                        'pk': 'EDITLOG#AGGREGATOR',
+                        'sk': f'{timestamp}#{event_id}',
+                        'editLogPartition': 'EDITLOG',
+                        'editLogSortKey': f'{timestamp}#AGGREGATOR#{event_id}',
+                        'entityId': event_id,
+                        'editorSub': 'AGGREGATOR',
+                        'timestamp': timestamp,
+                        'action': 'AGGREGATE'
+                    }
+                    put_item(edit_log_item)
                 else:
                     # Create new event
                     new_event = {
@@ -213,7 +252,7 @@ def process_group(group):
                         'weekId': week_id,
                         'groupId': group_id,
                         'categoryId': category_id,
-                        'sourceLocked': True, # Mark as sourceLocked for iCal events
+                        'sourceLocked': True,
                         'isDuplicate': False,
                         'duplicateOf': None,
                         'version': 1,
@@ -221,12 +260,6 @@ def process_group(group):
                         'createdAt': timestamp,
                         'updatedAt': timestamp
                     }
-                    
-                    # Try to get more info via extruct if URL is available
-                    # Note: this could be slow, maybe limit it or only do for new events
-                    # json_ld = fetch_json_ld(event_url)
-                    # if json_ld:
-                    #     new_event['jsonLd'] = json_ld
                     
                     logger.info(f"Creating new event {event_id}")
                     put_item(new_event)
@@ -236,19 +269,19 @@ def process_group(group):
                     version_item['sk'] = f"VERSION#{timestamp}#AGGREGATOR"
                     version_item['id'] = version_item['sk']
                     put_item(version_item)
-                
-                # Edit Log
-                edit_log_item = {
-                    'pk': 'EDITLOG#AGGREGATOR',
-                    'sk': f'{timestamp}#{event_id}',
-                    'editLogPartition': 'EDITLOG',
-                    'editLogSortKey': f'{timestamp}#AGGREGATOR#{event_id}',
-                    'entityId': event_id,
-                    'editorSub': 'AGGREGATOR',
-                    'timestamp': timestamp,
-                    'action': 'AGGREGATE'
-                }
-                put_item(edit_log_item)
+
+                    # Edit Log for new event
+                    edit_log_item = {
+                        'pk': 'EDITLOG#AGGREGATOR',
+                        'sk': f'{timestamp}#{event_id}',
+                        'editLogPartition': 'EDITLOG',
+                        'editLogSortKey': f'{timestamp}#AGGREGATOR#{event_id}',
+                        'entityId': event_id,
+                        'editorSub': 'AGGREGATOR',
+                        'timestamp': timestamp,
+                        'action': 'AGGREGATE'
+                    }
+                    put_item(edit_log_item)
                 
             except Exception as ee:
                 logger.exception(f"Failed to process event in group {group_id}")
